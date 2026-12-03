@@ -41,6 +41,7 @@
     <button id="btnCam">重开摄像头</button>
     <button id="btnMirror">镜像：开</button>
     <button id="btnClear">清空</button>
+    <button id="btnOk">确认识别</button>
     <button id="btnTeach">教它新符</button>
     <button id="btnWipe">清除自定义</button>
   </div>
@@ -446,6 +447,11 @@
     document.getElementById('btnClear').onclick = function(){
       strokes = []; cur = null; pending = false; symEl.textContent = ''; confEl.textContent = ''; lastResult = null;
     };
+    document.getElementById('btnOk').onclick = function(){
+      if(cur){ if(cur.length>=4) strokes.push(cur); cur=null; }
+      if(strokes.length===0){ symEl.textContent=''; confEl.textContent='没有笔画，先画一下'; return; }
+      finalizeSymbol();
+    };
     document.getElementById('btnTeach').onclick = function(){
       strokes = []; cur = null;
       symEl.textContent = '教你新符';
@@ -461,6 +467,13 @@
   }
 
   function onResults(res){
+    try { onResultsInner(res); } catch (e) {
+      lastErr = 'UI错误: ' + (e && e.message ? e.message : e);
+      try { hud.innerHTML = '⚠ ' + lastErr; } catch (_) { }
+    }
+  }
+
+  function onResultsInner(res){
     frames++;
     const now=performance.now();
     if(now-fpsAt>500){ fps=Math.round(frames*1000/(now-fpsAt)); frames=0; fpsAt=now; }
@@ -486,6 +499,15 @@
         endStroke();
       }
 
+      if(pose==='fist'){
+        if(!fistFrom) fistFrom = performance.now();
+        if(performance.now()-fistFrom > 800 && (strokes.length>0 || cur)){
+          if(cur){ if(cur.length>=4) strokes.push(cur); cur=null; }
+          finalizeSymbol();
+          fistFrom = 0;
+        }
+      } else { fistFrom = 0; }
+
       const pinching = detectPinch(lm);
       if(pinching && !pinchLatch){
         pinchLatch = true;
@@ -503,9 +525,11 @@
 
     drawTrail();
     if (lm) handCount++;
-    hud.innerHTML = 'FPS ' + fps + ' · 手势 ' + pose + ' · 笔画 ' + (strokes.length + (cur?1:0)) + (pending?' · 待确认':'') +
-      '<br>推理 ' + sentCount + ' 帧 · 见手 ' + handCount + ' 帧' +
-      (lastErr ? '<br>⚠ ' + lastErr.slice(0, 80) : '');
+    const pr = lm ? pinchRatio(lm) : null;
+    hud.innerHTML = 'FPS ' + fps + ' · ' + pose + ' · 笔画 ' + (strokes.length + (cur?1:0)) + (pending?' · 待确认':'') +
+      (pr ? ('<br>捏合比 ' + pr.r1.toFixed(2) + ' / ' + pr.r2.toFixed(2) + '（<0.55 触发）') : '') +
+      '<br>推理 ' + sentCount + ' · 见手 ' + handCount +
+      (lastErr ? '<br>⚠ ' + lastErr.slice(0, 90) : '');
 
     if(lastResult && now-lastResultAt>2600){ symEl.textContent=''; confEl.textContent=''; lastResult=null; }
   }
@@ -521,12 +545,14 @@
   }
 
   // 捏合检测：指尖距离 / 手掌尺度
-  function detectPinch(lm){
+  function pinchRatio(lm){
     const d=(a,b)=>Math.hypot(lm[a].x-lm[b].x, lm[a].y-lm[b].y);
     const scale=Math.max(1e-6, d(0,9));
-    const r1=d(4,8)/scale;   // 拇指-食指
-    const r2=d(4,12)/scale;  // 拇指-中指
-    return (r1<0.45) || (r2<0.45);
+    return { r1: d(4,8)/scale, r2: d(4,12)/scale };
+  }
+  function detectPinch(lm){
+    const r = pinchRatio(lm);
+    return (r.r1 < 0.55) || (r.r2 < 0.55);
   }
 
   function finalizeSymbol(){

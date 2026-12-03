@@ -74,6 +74,7 @@
   let lastResult = null;
   let lastResultAt = 0;
   let fps = 0, frames = 0, fpsAt = performance.now();
+  let sentCount = 0, handCount = 0, lastErr = '';
 
   // ---------- $1 识别器 ----------
   const TEMPLATES = [
@@ -261,7 +262,13 @@
       if (busy) return;
       if (video.readyState < 2) return;
       busy = true;
-      try { await hands.send({ image: video }); } catch (e) { }
+      try {
+        await hands.send({ image: video });
+        sentCount++;
+        lastErr = '';
+      } catch (e) {
+        lastErr = (e && e.message) ? e.message : String(e);
+      }
       busy = false;
     }, 40); // ~25fps
   }
@@ -270,9 +277,12 @@
     base = base || window.__MP_BASE || './mediapipe/';
     if (!window.Hands) { showMsg('MediaPipe 未就绪'); return; }
     hands = new Hands({ locateFile: f => base + f });
-    hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.6, minTrackingConfidence: 0.6 });
+    hands.setOptions({ maxNumHands: 1, modelComplexity: 0, minDetectionConfidence: 0.45, minTrackingConfidence: 0.45 });
     hands.onResults(onResults);
     showMsg('模型已就绪\n点击下方按钮开启摄像头');
+    if (hands.initialize) {
+      hands.initialize().then(() => { showMsg(''); }).catch(e => { showMsg('模型初始化失败：' + e.message); });
+    }
   }
 
   function bindButtons(){
@@ -316,7 +326,10 @@
     }
 
     drawTrail();
-    hud.innerHTML = 'FPS ' + fps + ' · 手势 ' + pose + ' · 轨迹点 ' + trail.length;
+    if (lm) handCount++;
+    hud.innerHTML = 'FPS ' + fps + ' · 手势 ' + pose + ' · 点 ' + trail.length +
+      '<br>推理 ' + sentCount + ' 帧 · 见手 ' + handCount + ' 帧' +
+      (lastErr ? '<br>⚠ ' + lastErr.slice(0, 80) : '');
 
     if(lastResult && now-lastResultAt>2600){ symEl.textContent=''; confEl.textContent=''; lastResult=null; }
   }

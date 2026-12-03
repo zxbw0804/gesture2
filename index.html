@@ -22,6 +22,7 @@
   #startBox{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:rgba(6,8,10,.72);z-index:5}
   #btnStart{flex:none;padding:16px 34px;border-radius:16px;border:1px solid #3a4a3a;background:linear-gradient(180deg,#2a3a2a,#1d2a1d);color:#d8f0c8;font-size:18px;font-weight:700;letter-spacing:.05em}
   #dbg{font-size:12px;color:#8fa08f;text-align:left;max-width:86vw;white-space:pre-line;line-height:1.6}
+  #errbox{position:absolute;left:8px;right:8px;bottom:8px;max-height:38vh;overflow:auto;background:rgba(60,10,10,.92);border:1px solid #a33;border-radius:10px;padding:8px 10px;font-size:11px;line-height:1.5;color:#ffb4b4;white-space:pre-wrap;display:none;z-index:9}
 </style>
 </head>
 <body>
@@ -32,6 +33,7 @@
     <div id="hud"></div>
     <div id="msg">正在加载手部模型…</div>
     <div id="result"><div class="big" id="sym"></div><div class="sub" id="conf"></div></div>
+    <div id="errbox"></div>
     <div id="startBox">
       <button id="btnStart">点击开启摄像头</button>
       <div id="dbg"></div>
@@ -342,10 +344,29 @@
     lines.push('页面地址: ' + location.origin);
     if (navigator.userAgent.indexOf('MicroMessenger') >= 0) lines.push('⚠ 微信内置浏览器会禁用摄像头，请用系统浏览器打开');
     if (navigator.userAgent.indexOf('aweme') >= 0) lines.push('⚠ 抖音内置浏览器可能禁用摄像头');
+    lines.push('UA: ' + navigator.userAgent.slice(0, 120));
     if (d) d.textContent = lines.join('\n');
   }
 
   function showMsg(t){ msg.textContent = t; }
+
+  const errBox = document.getElementById('errbox');
+  function showErr(t){
+    if (!errBox) return;
+    errBox.style.display = 'block';
+    errBox.textContent = String(t).slice(0, 1200);
+  }
+  window.addEventListener('error', function(e){
+    if (e && e.target && (e.target.src || e.target.href)) {
+      showErr('资源加载失败:\n' + (e.target.src || e.target.href));
+    } else if (e && e.message) {
+      showErr('JS 错误: ' + e.message + '\n' + (e.filename || '') + ':' + (e.lineno || ''));
+    }
+  }, true);
+  window.addEventListener('unhandledrejection', function(e){
+    const r = e && e.reason;
+    showErr('未处理异常: ' + ((r && (r.stack || r.message)) || r));
+  });
 
   const ASSETS = ['hands.js','hands.binarypb','hands_solution_packed_assets_loader.js',
     'hands_solution_packed_assets.data','hands_solution_simd_wasm_bin.js',
@@ -434,6 +455,12 @@
         const miss = await checkAssets(base);
         showMsg('模型初始化失败：' + (e && e.message ? e.message : e) +
           (miss.length ? '\n缺文件：' + miss.join(', ') : '\n资源都在，可能是 wasm 兼容问题'));
+        showErr('初始化异常:\n' + ((e && (e.stack || e.message)) || e) + '\n\nUA: ' + navigator.userAgent +
+          '\nSIMD: ' + (window.WebAssembly && WebAssembly.validate ? '检查中' : '无 WebAssembly'));
+        try {
+          const simd = WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11]));
+          showErr('初始化异常:\n' + ((e && (e.stack || e.message)) || e) + '\n\nSIMD 支持: ' + simd + '\nUA: ' + navigator.userAgent.slice(0,160));
+        } catch (_) {}
       });
     }
   }

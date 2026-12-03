@@ -18,7 +18,10 @@
   #bar{display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:#14171c;border-top:1px solid #232833}
   button{flex:1;padding:12px 10px;border-radius:12px;border:1px solid #2f3742;background:#1d232b;color:#e8e3d5;font-size:14px;font-weight:600}
   button:active{background:#2a323c}
-  #msg{position:absolute;left:0;right:0;top:40%;text-align:center;font-size:15px;color:#ffd479;padding:0 24px;line-height:1.7;text-shadow:0 1px 3px #000}
+  #msg{position:absolute;left:0;right:0;top:34%;text-align:center;font-size:15px;color:#ffd479;padding:0 24px;line-height:1.7;text-shadow:0 1px 3px #000;white-space:pre-line}
+  #startBox{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:rgba(6,8,10,.72);z-index:5}
+  #btnStart{flex:none;padding:16px 34px;border-radius:16px;border:1px solid #3a4a3a;background:linear-gradient(180deg,#2a3a2a,#1d2a1d);color:#d8f0c8;font-size:18px;font-weight:700;letter-spacing:.05em}
+  #dbg{font-size:12px;color:#8fa08f;text-align:left;max-width:86vw;white-space:pre-line;line-height:1.6}
 </style>
 </head>
 <body>
@@ -29,6 +32,10 @@
     <div id="hud"></div>
     <div id="msg">正在加载手部模型…</div>
     <div id="result"><div class="big" id="sym"></div><div class="sub" id="conf"></div></div>
+    <div id="startBox">
+      <button id="btnStart">点击开启摄像头</button>
+      <div id="dbg"></div>
+    </div>
   </div>
   <div id="bar">
     <button id="btnCam">重开摄像头</button>
@@ -197,28 +204,86 @@
   }
 
   // ---------- MediaPipe ----------
+  let hands = null, stream = null, detTimer = null;
+
+  function dbgInfo(){
+    const d = document.getElementById('dbg');
+    const lines = [];
+    lines.push('安全上下文: ' + (window.isSecureContext ? '是' : '否（必须 https）'));
+    lines.push('mediaDevices: ' + (navigator.mediaDevices ? '有' : '无（浏览器太旧或被限制）'));
+    lines.push('页面地址: ' + location.origin);
+    if (navigator.userAgent.indexOf('MicroMessenger') >= 0) lines.push('⚠ 微信内置浏览器会禁用摄像头，请用系统浏览器打开');
+    if (navigator.userAgent.indexOf('aweme') >= 0) lines.push('⚠ 抖音内置浏览器可能禁用摄像头');
+    if (d) d.textContent = lines.join('\n');
+  }
+
+  function showMsg(t){ msg.textContent = t; }
+
+  async function openCamera(){
+    showMsg('正在请求摄像头权限…');
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showMsg('此浏览器不支持摄像头\n请用 Chrome / Edge / Safari 打开');
+      return;
+    }
+    try {
+      if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
+      });
+      video.srcObject = stream;
+      await video.play();
+      document.getElementById('startBox').style.display = 'none';
+      showMsg('');
+      startDetect();
+    } catch (e) {
+      const name = e && e.name ? e.name : 'Error';
+      const map = {
+        NotAllowedError: '权限被拒绝：请在浏览器设置里允许摄像头',
+        PermissionDeniedError: '权限被拒绝：请在浏览器设置里允许摄像头',
+        NotFoundError: '没找到摄像头设备',
+        DevicesNotFoundError: '没找到摄像头设备',
+        NotReadableError: '摄像头被其他 App 占用（关掉相机/直播软件再试）',
+        TrackStartError: '摄像头被占用或驱动异常',
+        SecurityError: '安全限制：必须用 https 打开',
+        OverconstrainedError: '摄像头不支持该分辨率'
+      };
+      showMsg('无法打开摄像头：' + name + '\n' + (map[name] || (e && e.message) || ''));
+      dbgInfo();
+    }
+  }
+
+  function startDetect(){
+    if (!hands) { showMsg('手部模型未加载完成'); return; }
+    if (detTimer) clearInterval(detTimer);
+    let busy = false;
+    detTimer = setInterval(async () => {
+      if (busy) return;
+      if (video.readyState < 2) return;
+      busy = true;
+      try { await hands.send({ image: video }); } catch (e) { }
+      busy = false;
+    }, 40); // ~25fps
+  }
+
   function startHands(base){
     base = base || window.__MP_BASE || './mediapipe/';
-    if(!window.Hands){ msg.textContent='MediaPipe 未就绪'; return; }
-    const hands = new Hands({
-      locateFile: f => base + f
-    });
-    hands.setOptions({maxNumHands:1, modelComplexity:1, minDetectionConfidence:0.6, minTrackingConfidence:0.6});
+    if (!window.Hands) { showMsg('MediaPipe 未就绪'); return; }
+    hands = new Hands({ locateFile: f => base + f });
+    hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.6, minTrackingConfidence: 0.6 });
     hands.onResults(onResults);
+    showMsg('模型已就绪\n点击下方按钮开启摄像头');
+  }
 
-    let cam = null;
-    function open(){
-      if(cam && cam.stop) { try{cam.stop();}catch(e){} }
-      cam = new Camera(video, {
-        onFrame: async () => { await hands.send({image: video}); },
-        width: 640, height: 480, facingMode: 'user'
-      });
-      cam.start().then(()=>{ msg.textContent=''; }).catch(err=>{
-        msg.innerHTML='无法打开摄像头：' + (err && err.message ? err.message : err) + '<br>请用 https 打开，并允许摄像头权限';
-      });
-    }
-    document.getElementById('btnCam').onclick = open;
-    open();
+  function bindButtons(){
+    document.getElementById('btnStart').onclick = openCamera;
+    document.getElementById('btnCam').onclick = openCamera;
+    document.getElementById('btnMirror').onclick = function(){
+      mirror = !mirror; this.textContent = '镜像：' + (mirror ? '开' : '关');
+    };
+    document.getElementById('btnClear').onclick = function(){
+      trail = []; drawing = false; symEl.textContent = ''; confEl.textContent = ''; lastResult = null;
+    };
   }
 
   function onResults(res){
@@ -281,7 +346,7 @@
 
   resize();
   window.addEventListener('resize', resize);
-  window.__MP_READY = function(base){ try { resize(); startHands(base); } catch(e){ msg.textContent='启动失败: ' + e.message; } };
+  window.__MP_READY = function(base){ try { resize(); bindButtons(); startHands(base); } catch(e){ msg.textContent='启动失败: ' + e.message; } };
 })();
 </script>
 </body>

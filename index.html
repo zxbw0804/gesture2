@@ -73,8 +73,14 @@
   const confEl = document.getElementById('conf');
 
   let mirror = true;
-  let trail = [];
-  let drawing = false;
+  let strokes = [];       // 已完成的笔画
+  let cur = null;         // 当前笔画
+  let pending = false;    // 有笔画待确认
+  let pinchLatch = false;
+  let pinchHold = 0;
+  let pinchCool = 0;
+  let fistFrom = 0;
+  let teachMode = false;
   let noHandFrames = 0;
   let lastResult = null;
   let lastResultAt = 0;
@@ -198,7 +204,15 @@
     const bounds = [];
     let acc = 0;
     for (let i = 0; i < parts.length; i++) { acc += parts[i].length; bounds.push(acc); }
-    return { pts: out, bounds: bounds };
+    // 几何特征：曲折度 / 闭合度
+    let plen = 0;
+    for (let i = 1; i < out.length; i++) plen += d2(out[i-1], out[i]);
+    let bx0=1e9,by0=1e9,bx1=-1e9,by1=-1e9;
+    for (const p of out){ if(p.x<bx0)bx0=p.x; if(p.x>bx1)bx1=p.x; if(p.y<by0)by0=p.y; if(p.y>by1)by1=p.y; }
+    const diag = Math.max(1e-6, Math.hypot(bx1-bx0, by1-by0));
+    const closure = d2(out[0], out[out.length-1]) / diag;
+    const sinuosity = plen / diag;
+    return { pts: out, bounds: bounds, sinuosity: sinuosity, closure: closure };
   }
 
   function rotateNorm(norm, deg) {
@@ -211,7 +225,7 @@
       const dx = p.x - cx, dy = p.y - cy;
       return P(dx * ca - dy * sa + cx, dx * sa + dy * ca + cy);
     });
-    return { pts: pts, bounds: norm.bounds.slice() };
+    return { pts: pts, bounds: norm.bounds.slice(), sinuosity: norm.sinuosity, closure: norm.closure };
   }
 
   function scorePair(a, b) {
@@ -219,7 +233,12 @@
     let d = 0;
     for (let i = 0; i < a.pts.length; i++) d += d2(a.pts[i], b.pts[i]);
     d /= a.pts.length;
-    return Math.max(0, 1 - d / 0.48);
+    let s = Math.max(0, 1 - d / 0.48);
+    // 特征惩罚：曲折度、闭合度差异过大则扣分
+    const ds = Math.min(1, Math.abs((a.sinuosity||0) - (b.sinuosity||0)) / 1.2);
+    const dc = Math.min(1, Math.abs((a.closure||0) - (b.closure||0)) / 0.7);
+    s -= 0.30 * ds + 0.30 * dc;
+    return Math.max(0, s);
   }
 
   function variantsOf(norm) {
@@ -232,7 +251,7 @@
       for (const p of seg) revPts.push(p);
       last = b;
     }
-    list.push({ pts: revPts, bounds: norm.bounds.slice() });
+    list.push({ pts: revPts, bounds: norm.bounds.slice(), sinuosity: norm.sinuosity, closure: norm.closure });
     return list;
   }
 
@@ -328,7 +347,7 @@
     const pink=fingerExtended(lm,20,18);
     const count=[idx,mid,ring,pink].filter(Boolean).length;
     if(count===0) return 'fist';
-    if(idx&&!mid&&!ring&&!pink) return 'point';
+    if(idx && !(mid && ring && pink)) return 'point';
     if(count>=3) return 'open';
     return 'other';
   }
@@ -517,7 +536,6 @@
       const tip=lm[8];
       if(pose==='point'){
         if(!cur) cur=[];
-        if(idleTimer){ clearTimeout(idleTimer); idleTimer=null; }
         if(cur.length===0 || Math.hypot(tip.x-cur[cur.length-1].x, tip.y-cur[cur.length-1].y)>0.004){
           cur.push({x:tip.x, y:tip.y});
           if(cur.length>600) cur.shift();
@@ -535,14 +553,19 @@
         }
       } else { fistFrom = 0; }
 
-      const pinching = detectPinch(lm);
-      if(pinching && !pinchLatch){
-        pinchLatch = true;
-        if(strokes.length>0 || cur){
+      const pinching = detectPinch(lm) && pose !== 'point';
+      if(pinchCool > 0) pinchCool--;
+      if(pinching){
+        pinchHold++;
+        // 需连续保持 3 帧（约 120ms）才确认，且绘制中不触发
+        if(pinchHold >= 3 && pinchCool === 0 && (strokes.length>0 || cur)){
           if(cur){ if(cur.length>=4) strokes.push(cur); cur=null; }
           finalizeSymbol();
+          pinchCool = 12;   // 冷却约 0.5 秒
+          pinchHold = 0;
         }
-      } else if(!pinching){
+      } else {
+        pinchHold = 0;
         pinchLatch = false;
       }
     } else {
@@ -554,7 +577,7 @@
     if (lm) handCount++;
     const pr = lm ? pinchRatio(lm) : null;
     hud.innerHTML = 'FPS ' + fps + ' · ' + pose + ' · 笔画 ' + (strokes.length + (cur?1:0)) + (pending?' · 待确认':'') +
-      (pr ? ('<br>捏合比 ' + pr.r1.toFixed(2) + ' / ' + pr.r2.toFixed(2) + '（<0.55 触发）') : '') +
+      (pr ? ('<br>捏合比 ' + pr.r1.toFixed(2) + ' / ' + pr.r2.toFixed(2) + '（<0.42 触发）') : '') +
       '<br>推理 ' + sentCount + ' · 见手 ' + handCount +
       (lastErr ? '<br>⚠ ' + lastErr.slice(0, 90) : '');
 
@@ -579,12 +602,11 @@
   }
   function detectPinch(lm){
     const r = pinchRatio(lm);
-    return (r.r1 < 0.55) || (r.r2 < 0.55);
+    return (r.r1 < 0.34) || (r.r2 < 0.30);
   }
 
   function finalizeSymbol(){
-    idleTimer=null;
-    const all=strokes.filter(st=>st.length>=3);
+        const all=strokes.filter(st=>st.length>=3);
     if(all.length===0){ strokes=[]; return; }
     const totalPts=all.reduce((n,st)=>n+st.length,0);
     if(totalPts<12){ strokes=[]; symEl.textContent=''; confEl.textContent=''; return; }
@@ -603,6 +625,7 @@
     }
 
     const top=recognizeStrokes(all);
+    window.__dbg = { strokes: all.length, pts: totalPts, top: top.slice(0,3) };
     if(top.length===0){ strokes=[]; return; }
     const best=top[0], second=top[1]||{score:0};
     const margin=best.score-second.score;

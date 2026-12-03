@@ -36,7 +36,19 @@
     <button id="btnClear">清空轨迹</button>
   </div>
 </div>
-<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script>
+// 优先加载同源镜像的 MediaPipe，失败再回退 unpkg
+(function(){
+  function load(src, ok, fail){ var s=document.createElement('script'); s.src=src; s.onload=ok; s.onerror=fail; document.head.appendChild(s); }
+  window.__MP_BASE = './mediapipe/';
+  load('./mediapipe/hands.js', function(){ if(window.__MP_READY) window.__MP_READY('./mediapipe/'); }, function(){
+    var alt='https://unpkg.com/@mediapipe/hands@0.4.1675469240/';
+    load(alt+'hands.js', function(){ window.__MP_BASE=alt; if(window.__MP_READY) window.__MP_READY(alt); }, function(){
+      var m=document.getElementById('msg'); if(m) m.textContent='手部模型加载失败，请检查网络后刷新';
+    });
+  });
+})();
+</script>
 <script>
 (function(){
   'use strict';
@@ -185,10 +197,11 @@
   }
 
   // ---------- MediaPipe ----------
-  function startHands(){
-    if(!window.Hands){ msg.textContent='MediaPipe 加载失败，请检查网络后刷新'; return; }
+  function startHands(base){
+    base = base || window.__MP_BASE || './mediapipe/';
+    if(!window.Hands){ msg.textContent='MediaPipe 未就绪'; return; }
     const hands = new Hands({
-      locateFile: f => 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/' + f
+      locateFile: f => base + f
     });
     hands.setOptions({maxNumHands:1, modelComplexity:1, minDetectionConfidence:0.6, minTrackingConfidence:0.6});
     hands.onResults(onResults);
@@ -267,7 +280,8 @@
   document.getElementById('btnClear').onclick=function(){ trail=[]; drawing=false; symEl.textContent=''; confEl.textContent=''; };
 
   resize();
-  window.addEventListener('load', ()=>{ resize(); startHands(); });
+  window.addEventListener('resize', resize);
+  window.__MP_READY = function(base){ try { resize(); startHands(base); } catch(e){ msg.textContent='启动失败: ' + e.message; } };
 })();
 </script>
 </body>

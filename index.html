@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>手势画符识别 Demo</title>
+<style>
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:#0b0d10;color:#e8e3d5;font-family:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;overflow:hidden}
+  #wrap{position:fixed;inset:0;display:flex;flex-direction:column}
+  #stage{position:relative;flex:1;overflow:hidden;background:#000}
+  video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+  #cv{position:absolute;inset:0;width:100%;height:100%}
+  #hud{position:absolute;left:12px;top:12px;font-size:12px;line-height:1.6;color:#9fe0a7;text-shadow:0 1px 2px #000;pointer-events:none}
+  #result{position:absolute;left:0;right:0;bottom:10%;text-align:center;pointer-events:none}
+  #result .big{font-size:clamp(30px,9vw,64px);font-weight:800;letter-spacing:.06em;color:#ffe08a;text-shadow:0 3px 16px rgba(255,180,40,.55),0 1px 2px #000}
+  #result .sub{font-size:14px;color:#cfc7b0;margin-top:6px;text-shadow:0 1px 2px #000}
+  #bar{display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:#14171c;border-top:1px solid #232833}
+  button{flex:1;padding:12px 10px;border-radius:12px;border:1px solid #2f3742;background:#1d232b;color:#e8e3d5;font-size:14px;font-weight:600}
+  button:active{background:#2a323c}
+  #msg{position:absolute;left:0;right:0;top:40%;text-align:center;font-size:15px;color:#ffd479;padding:0 24px;line-height:1.7;text-shadow:0 1px 3px #000}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="stage">
+    <video id="v" autoplay playsinline muted></video>
+    <canvas id="cv"></canvas>
+    <div id="hud"></div>
+    <div id="msg">正在加载手部模型…</div>
+    <div id="result"><div class="big" id="sym"></div><div class="sub" id="conf"></div></div>
+  </div>
+  <div id="bar">
+    <button id="btnCam">重开摄像头</button>
+    <button id="btnMirror">镜像：开</button>
+    <button id="btnClear">清空轨迹</button>
+  </div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script>
+(function(){
+  'use strict';
+  const video = document.getElementById('v');
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+  const hud = document.getElementById('hud');
+  const msg = document.getElementById('msg');
+  const symEl = document.getElementById('sym');
+  const confEl = document.getElementById('conf');
+
+  let mirror = true;
+  let trail = [];
+  let drawing = false;
+  let noHandFrames = 0;
+  let lastResult = null;
+  let lastResultAt = 0;
+  let fps = 0, frames = 0, fpsAt = performance.now();
+
+  // ---------- $1 识别器 ----------
+  const TEMPLATES = [
+    { name: '火球 ▲', pts: [[0.12,0.88],[0.88,0.88],[0.5,0.12],[0.12,0.88]] },
+    { name: '护盾 ○', pts: circlePts(0.5,0.52,0.36,40) },
+    { name: '闪电 ⚡', pts: [[0.62,0.06],[0.30,0.52],[0.60,0.50],[0.34,0.94]] },
+    { name: '治疗 ✚', pts: [[0.5,0.1],[0.5,0.9],[0.5,0.5],[0.1,0.5],[0.9,0.5]] },
+    { name: '飞弹 →', pts: [[0.1,0.5],[0.9,0.5]] },
+    { name: '冰锥 ❄', pts: [[0.5,0.08],[0.5,0.92],[0.2,0.42],[0.8,0.42]] },
+    { name: 'Z 字形', pts: [[0.12,0.12],[0.88,0.12],[0.12,0.88],[0.88,0.88]] }
+  ];
+  function circlePts(cx, cy, r, n){
+    const a=[]; for(let i=0;i<=n;i++){const t=i/n*Math.PI*2; a.push([cx+Math.cos(t)*r, cy+Math.sin(t)*r]);}
+    return a;
+  }
+  function dist(a,b){const dx=a.x-b.x,dy=a.y-b.y;return Math.hypot(dx,dy);}
+  function pathLen(p){let d=0;for(let i=1;i<p.length;i++)d+=dist(p[i-1],p[i]);return d;}
+  function resample(points,n){
+    n=n||64;
+    if(points.length<2) return null;
+    const I=pathLen(points)/(n-1);
+    if(I<=0) return null;
+    let D=0; const out=[{x:points[0].x,y:points[0].y}];
+    const pts=points.map(p=>({x:p.x,y:p.y}));
+    for(let i=1;i<pts.length;i++){
+      const d=dist(pts[i-1],pts[i]);
+      if(D+d>=I && d>0){
+        const t=(I-D)/d;
+        const q={x:pts[i-1].x+t*(pts[i].x-pts[i-1].x), y:pts[i-1].y+t*(pts[i].y-pts[i-1].y)};
+        out.push(q); pts.splice(i,0,q); D=0;
+      } else { D+=d; }
+    }
+    while(out.length<n) out.push({x:pts[pts.length-1].x,y:pts[pts.length-1].y});
+    return out.slice(0,n);
+  }
+  function normalize(points){
+    const p=resample(points,64); if(!p) return null;
+    let cx=0,cy=0; for(const q of p){cx+=q.x;cy+=q.y;} cx/=p.length; cy/=p.length;
+    const ang=Math.atan2(cy-p[0].y, cx-p[0].x);
+    const ca=Math.cos(-ang), sa=Math.sin(-ang);
+    let minX=1e9,minY=1e9,maxX=-1e9,maxY=-1e9;
+    const rot=p.map(q=>{
+      const dx=q.x-p[0].x, dy=q.y-p[0].y;
+      const x=dx*ca-dy*sa, y=dx*sa+dy*ca;
+      if(x<minX)minX=x; if(x>maxX)maxX=x; if(y<minY)minY=y; if(y>maxY)maxY=y;
+      return {x,y};
+    });
+    const w=Math.max(1e-6,maxX-minX), h=Math.max(1e-6,maxY-minY), s=1/Math.max(w,h);
+    let sx=0,sy=0; const scaled=rot.map(q=>{const x=(q.x-minX)*s,y=(q.y-minY)*s; sx+=x;sy+=y; return {x,y};});
+    sx/=64; sy/=64;
+    return scaled.map(q=>({x:q.x-sx,y:q.y-sy}));
+  }
+  const NORM_TPL = TEMPLATES.map(t=>({name:t.name, pts:normalize(t.pts.map(p=>({x:p[0],y:p[1]})))})).filter(t=>t.pts);
+  function recognize(points){
+    const n=normalize(points); if(!n) return null;
+    let best=null;
+    for(const t of NORM_TPL){
+      let d=0; for(let i=0;i<64;i++) d+=dist(n[i],t.pts[i]);
+      d/=64;
+      const score=Math.max(0,1-d/0.5);
+      if(!best||score>best.score) best={name:t.name,score};
+    }
+    return best;
+  }
+
+  // ---------- 绘制 ----------
+  function resize(){
+    const r=cv.getBoundingClientRect();
+    const dpr=Math.min(window.devicePixelRatio||1,2);
+    cv.width=Math.max(1,Math.round(r.width*dpr));
+    cv.height=Math.max(1,Math.round(r.height*dpr));
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+  window.addEventListener('resize',resize);
+
+  function drawTrail(){
+    const r=cv.getBoundingClientRect();
+    const W=r.width, H=r.height;
+    if(trail.length>1){
+      ctx.lineWidth=Math.max(3,W/160); ctx.lineCap='round'; ctx.lineJoin='round';
+      ctx.strokeStyle='rgba(255,214,110,.95)';
+      ctx.shadowColor='rgba(255,170,40,.8)'; ctx.shadowBlur=12;
+      ctx.beginPath();
+      for(let i=0;i<trail.length;i++){
+        const p=trail[i];
+        const x=(mirror?1-p.x:p.x)*W, y=p.y*H;
+        i?ctx.lineTo(x,y):ctx.moveTo(x,y);
+      }
+      ctx.stroke(); ctx.shadowBlur=0;
+      const last=trail[trail.length-1];
+      ctx.beginPath();
+      ctx.arc((mirror?1-last.x:last.x)*W, last.y*H, Math.max(5,W/90), 0, Math.PI*2);
+      ctx.fillStyle='#fff2c0'; ctx.fill();
+    }
+  }
+  function drawHand(lm){
+    const r=cv.getBoundingClientRect();
+    const W=r.width, H=r.height;
+    const P=i=>{const p=lm[i]; return {x:(mirror?1-p.x:p.x)*W, y:p.y*H};};
+    const E=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+             [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+    ctx.strokeStyle='rgba(150,230,255,.75)'; ctx.lineWidth=Math.max(2,W/240);
+    for(const [a,b] of E){const p=P(a),q=P(b);ctx.beginPath();ctx.moveTo(p.x,p.y);ctx.lineTo(q.x,q.y);ctx.stroke();}
+    ctx.fillStyle='rgba(190,245,255,.95)';
+    for(let i=0;i<lm.length;i++){const p=P(i);ctx.beginPath();ctx.arc(p.x,p.y,Math.max(2.5,W/200),0,Math.PI*2);ctx.fill();}
+    const tip=P(8);
+    ctx.beginPath(); ctx.arc(tip.x,tip.y,Math.max(7,W/80),0,Math.PI*2);
+    ctx.strokeStyle='rgba(255,220,120,.9)'; ctx.lineWidth=Math.max(2,W/240); ctx.stroke();
+  }
+
+  // ---------- 手势判定 ----------
+  function fingerExtended(lm, tip, pip){
+    const w=lm[0];
+    const dt=Math.hypot(lm[tip].x-w.x, lm[tip].y-w.y);
+    const dp=Math.hypot(lm[pip].x-w.x, lm[pip].y-w.y);
+    return dt > dp*1.12;
+  }
+  function poseOf(lm){
+    const idx=fingerExtended(lm,8,6);
+    const mid=fingerExtended(lm,12,10);
+    const ring=fingerExtended(lm,16,14);
+    const pink=fingerExtended(lm,20,18);
+    const count=[idx,mid,ring,pink].filter(Boolean).length;
+    if(count===0) return 'fist';
+    if(idx&&!mid&&!ring&&!pink) return 'point';
+    if(count>=3) return 'open';
+    return 'other';
+  }
+
+  // ---------- MediaPipe ----------
+  function startHands(){
+    if(!window.Hands){ msg.textContent='MediaPipe 加载失败，请检查网络后刷新'; return; }
+    const hands = new Hands({
+      locateFile: f => 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/' + f
+    });
+    hands.setOptions({maxNumHands:1, modelComplexity:1, minDetectionConfidence:0.6, minTrackingConfidence:0.6});
+    hands.onResults(onResults);
+
+    let cam = null;
+    function open(){
+      if(cam && cam.stop) { try{cam.stop();}catch(e){} }
+      cam = new Camera(video, {
+        onFrame: async () => { await hands.send({image: video}); },
+        width: 640, height: 480, facingMode: 'user'
+      });
+      cam.start().then(()=>{ msg.textContent=''; }).catch(err=>{
+        msg.innerHTML='无法打开摄像头：' + (err && err.message ? err.message : err) + '<br>请用 https 打开，并允许摄像头权限';
+      });
+    }
+    document.getElementById('btnCam').onclick = open;
+    open();
+  }
+
+  function onResults(res){
+    frames++;
+    const now=performance.now();
+    if(now-fpsAt>500){ fps=Math.round(frames*1000/(now-fpsAt)); frames=0; fpsAt=now; }
+
+    const W=cv.getBoundingClientRect().width, H=cv.getBoundingClientRect().height;
+    ctx.clearRect(0,0,W,H);
+
+    const lm = res.multiHandLandmarks && res.multiHandLandmarks[0];
+    let pose='none';
+    if(lm){
+      noHandFrames=0;
+      drawHand(lm);
+      pose=poseOf(lm);
+      const tip=lm[8];
+      if(pose==='point'){
+        if(!drawing){ drawing=true; trail=[]; }
+        if(trail.length===0 || Math.hypot(tip.x-trail[trail.length-1].x, tip.y-trail[trail.length-1].y)>0.004){
+          trail.push({x:tip.x, y:tip.y});
+          if(trail.length>600) trail.shift();
+        }
+      } else if(drawing){
+        finishStroke();
+      }
+    } else {
+      noHandFrames++;
+      if(drawing && noHandFrames>6) finishStroke();
+    }
+
+    drawTrail();
+    hud.innerHTML = 'FPS ' + fps + ' · 手势 ' + pose + ' · 轨迹点 ' + trail.length;
+
+    if(lastResult && now-lastResultAt>2600){ symEl.textContent=''; confEl.textContent=''; lastResult=null; }
+  }
+
+  function finishStroke(){
+    drawing=false;
+    if(trail.length>=10){
+      const r=recognize(trail);
+      if(r && r.score>=0.62){
+        lastResult=r; lastResultAt=performance.now();
+        symEl.textContent=r.name;
+        confEl.textContent='置信度 ' + (r.score*100).toFixed(0) + '%';
+        if(navigator.vibrate) navigator.vibrate(30);
+      } else {
+        symEl.textContent='?';
+        confEl.textContent='没认出，再画一次（置信度 ' + (r? (r.score*100).toFixed(0):0) + '%）';
+        lastResult=null;
+      }
+    }
+    setTimeout(()=>{ if(!drawing) trail=[]; }, 700);
+  }
+
+  document.getElementById('btnMirror').onclick=function(){
+    mirror=!mirror; this.textContent='镜像：'+(mirror?'开':'关');
+  };
+  document.getElementById('btnClear').onclick=function(){ trail=[]; drawing=false; symEl.textContent=''; confEl.textContent=''; };
+
+  resize();
+  window.addEventListener('load', ()=>{ resize(); startHands(); });
+})();
+</script>
+</body>
+</html>
